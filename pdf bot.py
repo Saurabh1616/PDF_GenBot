@@ -7,8 +7,8 @@ import img2pdf
 from aiohttp import web
 from PyPDF2 import PdfMerger
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
-from telegram.error import BadRequest
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.error import BadRequest, TelegramError
 
 # --- CONFIGURATION ---
 TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TOKEN") or "").strip()
@@ -21,6 +21,8 @@ PORT = int(os.environ.get("PORT", "8080"))
 
 # Storage for user files
 user_data = {} # Stores list of bytes (images or PDFs)
+pending_files = {} # Stores file_id + type while user joins the channel
+pending_done = set() # Users who tapped /done before joining
 
 async def is_subscribed(app, user_id):
     try:
@@ -38,34 +40,46 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "4️⃣ Type /clear to reset."
     )
 
+async def _build_forcesub_markup():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK)],
+        [InlineKeyboardButton("🔄 Try Again", callback_data="try_again")],
+    ])
+
+
 async def collect_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+
+    if update.message.photo:
+        file_id = update.message.photo[-1].file_id
+        ext = "photo"
+    else:
+        file_id = update.message.document.file_id
+        ext = "pdf"
+
     if not await is_subscribed(context.application, user_id):
-        keyboard = [[InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK)]]
-        return await update.message.reply_text("🚫 Join @Snorlax08 to use this bot!", reply_markup=InlineKeyboardMarkup(keyboard))
+        pending_files.setdefault(user_id, []).append({"type": ext, "file_id": file_id})
+        return await update.message.reply_text(
+            f"🚫 Join {CHANNEL_ID} to use this bot!\n"
+            f"📥 Saved {len(pending_files[user_id])} item(s) — tap <b>🔄 Try Again</b> after joining so you don't have to resend!",
+            parse_mode="HTML",
+            reply_markup=await _build_forcesub_markup(),
+        )
 
     if user_id not in user_data:
         user_data[user_id] = []
 
-    # Check if user sent a Photo or a Document (PDF)
-    if update.message.photo:
-        file = await update.message.photo[-1].get_file()
-        ext = "photo"
-    else:
-        file = await update.message.document.get_file()
-        ext = "pdf"
-
+    file = await context.bot.get_file(file_id)
     file_bytes = await file.download_as_bytearray()
     user_data[user_id].append({"type": ext, "content": bytes(file_bytes)})
     
     await update.message.reply_text(f"📥 Added! Total items: {len(user_data[user_id])}. Send more or /done.")
 
-async def process_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+async def _execute_merge_for_user(user_id: int, reply_target):
     if user_id not in user_data or not user_data[user_id]:
-        return await update.message.reply_text("❌ No files sent!")
+        return await reply_target.reply_text("❌ No files sent!")
 
-    await update.message.reply_text("⚙️ Processing your request...")
+    await reply_target.reply_text("⚙️ Processing your request...")
     
     try:
         first_item_type = user_data[user_id][0]['type']
@@ -86,14 +100,71 @@ async def process_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         output_pdf.seek(0)
         output_pdf.name = "Snorlax_Merged.pdf"
-        await update.message.reply_document(document=output_pdf, caption="✅ Task Complete!")
+        await reply_target.reply_document(document=output_pdf, caption="✅ Task Complete!")
         del user_data[user_id] # Clear memory
 
     except Exception as e:
-        await update.message.reply_text(f"⚠️ Error: {str(e)}")
+        await reply_target.reply_text(f"⚠️ Error: {str(e)}")
+
+async def process_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if not await is_subscribed(context.application, user_id):
+        pending_done.add(user_id)
+        return await update.message.reply_text(
+            f"🚫 Join {CHANNEL_ID} to use this bot!\n"
+            "Tap <b>🔄 Try Again</b> after joining to continue!",
+            parse_mode="HTML",
+            reply_markup=await _build_forcesub_markup(),
+        )
+    await _execute_merge_for_user(user_id, update.message)
+
+async def try_again_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query is None:
+        return
+    user_id = query.from_user.id
+    if not await is_subscribed(context.application, user_id):
+        await query.answer("❌ You haven't joined the channel yet! Please join and tap Try Again.", show_alert=True)
+        return
+
+    saved = pending_files.pop(user_id, [])
+    run_done = user_id in pending_done
+    pending_done.discard(user_id)
+
+    if not saved and not run_done:
+        await query.answer("✅ Verified! You can now send photos or PDFs.")
+        try:
+            await query.message.edit_text("✅ Membership verified! Send photos or PDFs to begin.")
+        except TelegramError:
+            pass
+        return
+
+    await query.answer("✅ Verified! Loading your saved files...")
+    user_data.setdefault(user_id, [])
+    for item in saved:
+        f = await context.bot.get_file(item["file_id"])
+        fb = await f.download_as_bytearray()
+        user_data[user_id].append({"type": item["type"], "content": bytes(fb)})
+
+    try:
+        await query.message.edit_text(
+            f"✅ Verified! Loaded {len(saved)} saved item(s). Total items: {len(user_data[user_id])}."
+        )
+    except TelegramError:
+        pass
+
+    if run_done:
+        await _execute_merge_for_user(user_id, query.message)
+    else:
+        await query.message.reply_text(
+            f"📥 Added! Total items: {len(user_data[user_id])}. Send more or /done."
+        )
 
 async def clear_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_data.pop(update.effective_user.id, None)
+    user_id = update.effective_user.id
+    user_data.pop(user_id, None)
+    pending_files.pop(user_id, None)
+    pending_done.discard(user_id)
     await update.message.reply_text("🗑 Cleared!")
 
 
@@ -160,6 +231,7 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("done", process_done))
     app.add_handler(CommandHandler("clear", clear_files))
+    app.add_handler(CallbackQueryHandler(try_again_callback, pattern=r"^try_again$"))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.PDF, collect_files))
 
     if WEBHOOK_URL:
