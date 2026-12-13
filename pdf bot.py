@@ -1,14 +1,23 @@
+import asyncio
+import hmac
 import io
+import os
+import signal
 import img2pdf
+from aiohttp import web
 from PyPDF2 import PdfMerger
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes
 from telegram.error import BadRequest
 
 # --- CONFIGURATION ---
-TOKEN = "8587504868:AAGBniaXyp6IG833j0qIpLX-TZD-maRTP-s"
-CHANNEL_ID = "@Snorlax08"
-CHANNEL_LINK = "https://t.me/Snorlax08"
+TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TOKEN") or "").strip()
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@Snorlax08").strip()
+CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "https://t.me/Snorlax08").strip()
+WEBHOOK_URL = (os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+WEBHOOK_PATH = "/" + os.environ.get("WEBHOOK_PATH", "/webhook").strip().lstrip("/")
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+PORT = int(os.environ.get("PORT", "8080"))
 
 # Storage for user files
 user_data = {} # Stores list of bytes (images or PDFs)
@@ -83,10 +92,81 @@ async def process_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await update.message.reply_text(f"⚠️ Error: {str(e)}")
 
-if __name__ == '__main__':
+async def clear_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_data.pop(update.effective_user.id, None)
+    await update.message.reply_text("🗑 Cleared!")
+
+
+async def run_webhook_server(app) -> None:
+    """Run the bot behind an aiohttp webhook + /health HTTP server."""
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.Response(text="ok")
+
+    async def telegram_webhook(request: web.Request) -> web.Response:
+        if WEBHOOK_SECRET:
+            header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not hmac.compare_digest(header, WEBHOOK_SECRET):
+                return web.Response(status=403, text="forbidden")
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.Response(status=400, text="bad json")
+        update = Update.de_json(payload, app.bot)
+        if update is not None:
+            await app.update_queue.put(update)
+        return web.Response(text="ok")
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    web_app.router.add_get("/health", health)
+    web_app.router.add_post(WEBHOOK_PATH, telegram_webhook)
+
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except (NotImplementedError, RuntimeError):
+            pass
+
+    target_url = f"{WEBHOOK_URL}{WEBHOOK_PATH}"
+    try:
+        async with app:
+            await app.start()
+            await site.start()
+            await app.bot.set_webhook(
+                url=target_url,
+                allowed_updates=Update.ALL_TYPES,
+                secret_token=WEBHOOK_SECRET or None,
+                drop_pending_updates=False,
+            )
+            print(f"Webhook listening on 0.0.0.0:{PORT} ({target_url})")
+            await stop_event.wait()
+            await app.stop()
+    finally:
+        await runner.cleanup()
+
+
+def main() -> None:
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is required.")
+
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("done", process_done))
-    app.add_handler(CommandHandler("clear", lambda u, c: user_data.pop(u.effective_user.id, None) or u.message.reply_text("🗑 Cleared!")))
+    app.add_handler(CommandHandler("clear", clear_files))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.PDF, collect_files))
-    app.run_polling()
+
+    if WEBHOOK_URL:
+        asyncio.run(run_webhook_server(app))
+    else:
+        app.run_polling()
+
+
+if __name__ == '__main__':
+    main()
