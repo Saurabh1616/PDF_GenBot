@@ -3,6 +3,7 @@ import hmac
 import io
 import os
 import signal
+import time
 import img2pdf
 from aiohttp import web
 from PyPDF2 import PdfMerger
@@ -23,6 +24,7 @@ PORT = int(os.environ.get("PORT", "8080"))
 user_data = {} # Stores list of bytes (images or PDFs)
 pending_files = {} # Stores file_id + type while user joins the channel
 pending_done = set() # Users who tapped /done before joining
+BOOT_TIME = time.monotonic()
 
 async def is_subscribed(app, user_id):
     try:
@@ -38,6 +40,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "2️⃣ Send PDF Files to merge them.\n"
         "3️⃣ Type /done to finish.\n"
         "4️⃣ Type /clear to reset."
+    )
+
+
+async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    t0 = time.perf_counter()
+    msg = await update.message.reply_text("🏓 Checking ping...")
+    latency_ms = (time.perf_counter() - t0) * 1000.0
+    uptime_s = max(0, int(time.monotonic() - BOOT_TIME))
+    hrs, rem = divmod(uptime_s, 3600)
+    mins, secs = divmod(rem, 60)
+    await msg.edit_text(
+        f"🏓 <b>Pong!</b>\n⚡ <b>Latency:</b> <code>{latency_ms:.0f} ms</code>\n"
+        f"⏱ <b>Uptime:</b> <code>{hrs}h {mins}m {secs}s</code>\n🤖 <b>Status:</b> Active &amp; Online",
+        parse_mode="HTML",
     )
 
 async def _build_forcesub_markup():
@@ -229,6 +245,7 @@ def main() -> None:
 
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CommandHandler("done", process_done))
     app.add_handler(CommandHandler("clear", clear_files))
     app.add_handler(CallbackQueryHandler(try_again_callback, pattern=r"^try_again$"))
